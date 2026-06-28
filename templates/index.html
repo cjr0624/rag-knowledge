@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RAG 知识库问答系统</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/htmx.org@1.9.12"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        brand: { 50: '#eef2ff', 500: '#6366f1', 600: '#4f46e5', 700: '#4338ca' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .chat-scroll::-webkit-scrollbar { width: 6px; }
+        .chat-scroll::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+        .typing::after { content: '▊'; animation: blink 1s infinite; }
+        @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0} }
+        #drop-zone.drag-over { border-color: #6366f1; background: #eef2ff; }
+    </style>
+</head>
+<body class="bg-gray-50 min-h-screen font-sans">
+
+    <!-- Header -->
+    <header class="bg-white border-b border-gray-200 shadow-sm">
+        <div class="max-w-5xl mx-auto px-6 py-4 flex items-center gap-3">
+            <span class="text-2xl">📚</span>
+            <h1 class="text-xl font-bold text-gray-800">RAG 知识库问答系统</h1>
+            <span class="text-xs text-gray-400 ml-2 bg-gray-100 px-2 py-0.5 rounded">FastAPI + ChromaDB + DeepSeek</span>
+        </div>
+    </header>
+
+    <main class="max-w-5xl mx-auto px-6 py-6 space-y-6">
+
+        <!-- ========== 上传区 ========== -->
+        <section>
+            <div id="drop-zone"
+                 class="border-2 border-dashed border-gray-300 rounded-xl p-8 text-center
+                        transition-colors cursor-pointer bg-white">
+                <form id="upload-form"
+                      hx-post="/upload"
+                      hx-target="#doc-list-area"
+                      hx-swap="innerHTML"
+                      hx-encoding="multipart/form-data"
+                      hx-on::after-request="if(event.detail.successful) { fileInput.value=''; updateDocMsg(event); loadDocs(); }">
+
+                    <input type="file" id="file-input" name="file" accept=".pdf,.txt"
+                           class="hidden" onchange="this.form.dispatchEvent(new Event('submit',{bubbles:true}));">
+
+                    <div onclick="document.getElementById('file-input').click()" class="cursor-pointer">
+                        <svg class="w-10 h-10 mx-auto text-gray-400 mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
+                                  d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+                        </svg>
+                        <p class="text-gray-600 font-medium">拖拽 PDF / TXT 文件到此处，或 <span class="text-brand-600 underline">点击选择</span></p>
+                        <p class="text-sm text-gray-400 mt-1">支持 .pdf、.txt 格式</p>
+                    </div>
+
+                    <!-- 上传进度提示 -->
+                    <div id="upload-msg" class="hidden mt-3 text-sm"></div>
+                </form>
+            </div>
+        </section>
+
+        <!-- ========== 文档列表 ========== -->
+        <section class="bg-white rounded-xl border border-gray-200 shadow-sm">
+            <div class="px-5 py-3 border-b border-gray-100 flex items-center justify-between">
+                <h2 class="font-semibold text-gray-700">📄 已入库文档</h2>
+                <button onclick="loadDocs()" class="text-sm text-brand-600 hover:underline">刷新</button>
+            </div>
+            <div id="doc-list-area" class="divide-y divide-gray-100" hx-get="/documents" hx-trigger="load" hx-swap="innerHTML">
+                <!-- HTMX 加载 -->
+                <div class="px-5 py-8 text-center text-gray-400">加载中...</div>
+            </div>
+        </section>
+
+        <!-- ========== 问答区 ========== -->
+        <section class="bg-white rounded-xl border border-gray-200 shadow-sm flex flex-col" style="min-height: 480px;">
+            <div class="px-5 py-3 border-b border-gray-100">
+                <h2 class="font-semibold text-gray-700">💬 知识库问答</h2>
+            </div>
+
+            <!-- 消息列表 -->
+            <div id="chat-messages" class="flex-1 px-5 py-4 space-y-4 overflow-y-auto chat-scroll" style="max-height: 500px;">
+                <div class="text-center text-gray-400 text-sm py-12">
+                    <p class="text-3xl mb-2">🤖</p>
+                    <p>上传文档后，在这里向知识库提问</p>
+                </div>
+            </div>
+
+            <!-- 输入区 -->
+            <form id="chat-form" onsubmit="sendMessage(event)" class="border-t border-gray-100 px-5 py-3 flex gap-3">
+                <input id="question-input"
+                       type="text"
+                       placeholder="输入你的问题..."
+                       autocomplete="off"
+                       class="flex-1 border border-gray-300 rounded-lg px-4 py-2.5 text-sm
+                              focus:outline-none focus:ring-2 focus:ring-brand-500 focus:border-transparent
+                              disabled:bg-gray-100 disabled:cursor-not-allowed">
+                <button id="send-btn" type="submit"
+                        class="bg-brand-600 text-white px-5 py-2.5 rounded-lg text-sm font-medium
+                               hover:bg-brand-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+                    发送
+                </button>
+            </form>
+        </section>
+
+    </main>
+
+    <!-- ========== 模板 ========== -->
+    <template id="tmpl-user-msg">
+        <div class="flex justify-end">
+            <div class="bg-brand-600 text-white rounded-2xl rounded-br-md px-4 py-2.5 max-w-[80%] text-sm leading-relaxed shadow-sm">
+                {{CONTENT}}
+            </div>
+        </div>
+    </template>
+
+    <template id="tmpl-ai-start">
+        <div class="flex gap-3" id="ai-msg-{{ID}}">
+            <div class="w-8 h-8 rounded-full bg-brand-100 flex items-center justify-center text-sm shrink-0">🤖</div>
+            <div class="flex-1 min-w-0">
+                <div id="sources-{{ID}}" class="mb-2"></div>
+                <div id="answer-{{ID}}" class="text-gray-800 text-sm leading-relaxed"></div>
+            </div>
+        </div>
+    </template>
+
+    <script>
+        // ============= 拖拽上传 =============
+        const dropZone = document.getElementById('drop-zone');
+        const fileInput = document.getElementById('file-input');
+
+        ['dragenter','dragover'].forEach(e => dropZone.addEventListener(e, ev => { ev.preventDefault(); dropZone.classList.add('drag-over'); }));
+        ['dragleave','drop'].forEach(e => dropZone.addEventListener(e, ev => { ev.preventDefault(); dropZone.classList.remove('drag-over'); }));
+        dropZone.addEventListener('drop', ev => {
+            const files = ev.dataTransfer.files;
+            if (!files.length) return;
+            const formData = new FormData();
+            for (let f of files) formData.append('file', f);
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', '/upload');
+            xhr.onload = () => { updateDocMsg({detail:{xhr:{response:xhr.responseText}}}); loadDocs(); };
+            xhr.send(formData);
+        });
+
+        function updateDocMsg(e) {
+            const msg = document.getElementById('upload-msg');
+            const resp = JSON.parse(e.detail.xhr.response);
+            msg.classList.remove('hidden');
+            if (resp.ok) {
+                msg.className = 'mt-3 text-sm text-green-600';
+                msg.textContent = `✅ ${resp.filename} — ${resp.chunks} 个文本块已入库`;
+            } else {
+                msg.className = 'mt-3 text-sm text-red-500';
+                msg.textContent = `❌ ${resp.error}`;
+            }
+        }
+
+        // ============= 文档列表 =============
+        async function loadDocs() {
+            const area = document.getElementById('doc-list-area');
+            try {
+                const res = await fetch('/documents');
+                const data = await res.json();
+                if (!data.ok || !data.documents.length) {
+                    area.innerHTML = '<div class="px-5 py-8 text-center text-gray-400">暂无已入库文档，上传 PDF 或 TXT 开始</div>';
+                    return;
+                }
+                area.innerHTML = data.documents.map(d => `
+                    <div class="px-5 py-3 flex items-center justify-between hover:bg-gray-50 transition-colors">
+                        <div class="flex items-center gap-3 min-w-0">
+                            <span class="text-lg">${d.filename.endsWith('.pdf') ? '📕' : '📄'}</span>
+                            <span class="text-sm text-gray-700 truncate">${d.filename}</span>
+                            <span class="text-xs text-gray-400 bg-gray-100 px-2 py-0.5 rounded">${d.chunks} chunks</span>
+                        </div>
+                        <button onclick="removeDoc('${d.id}')"
+                                class="text-red-400 hover:text-red-600 hover:bg-red-50 rounded-lg px-3 py-1 text-sm transition-colors">
+                            删除
+                        </button>
+                    </div>
+                `).join('');
+            } catch(e) {
+                area.innerHTML = '<div class="px-5 py-8 text-center text-red-400">加载失败，请刷新重试</div>';
+            }
+        }
+
+        async function removeDoc(docId) {
+            if (!confirm('确认删除该文档及其所有向量？')) return;
+            await fetch(`/documents/${docId}`, { method: 'DELETE' });
+            loadDocs();
+        }
+
+        // ============= 问答（SSE 流式） =============
+        let isStreaming = false;
+
+        async function sendMessage(e) {
+            e.preventDefault();
+            if (isStreaming) return;
+
+            const input = document.getElementById('question-input');
+            const btn = document.getElementById('send-btn');
+            const question = input.value.trim();
+            if (!question) return;
+
+            const msgContainer = document.getElementById('chat-messages');
+
+            // 清空空状态
+            const empty = msgContainer.querySelector('.text-center');
+            if (empty) empty.remove();
+
+            // 渲染用户消息
+            const userTmpl = document.getElementById('tmpl-user-msg').innerHTML;
+            msgContainer.insertAdjacentHTML('beforeend', userTmpl.replace('{{CONTENT}}', escapeHtml(question)));
+            scrollChat();
+
+            // AI 消息占位
+            const msgId = Date.now();
+            const aiTmpl = document.getElementById('tmpl-ai-start').innerHTML.replaceAll('{{ID}}', msgId);
+            msgContainer.insertAdjacentHTML('beforeend', aiTmpl);
+            const answerEl = document.getElementById(`answer-${msgId}`);
+            const sourcesEl = document.getElementById(`sources-${msgId}`);
+            const aiBlock = document.getElementById(`ai-msg-${msgId}`);
+            scrollChat();
+
+            // 禁用输入
+            input.value = '';
+            input.disabled = true;
+            btn.disabled = true;
+            isStreaming = true;
+            answerEl.classList.add('typing');
+
+            try {
+                const res = await fetch('/chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ question })
+                });
+
+                const reader = res.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+                let fullAnswer = '';
+
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    buffer += decoder.decode(value, { stream: true });
+
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop() || '';
+
+                    for (const line of lines) {
+                        if (!line.startsWith('data: ')) continue;
+                        try {
+                            const data = JSON.parse(line.slice(6));
+                            if (data.type === 'sources' && data.chunks?.length) {
+                                sourcesEl.innerHTML = data.chunks.map((c, i) =>
+                                    `<div class="text-xs text-gray-500 mb-1 flex gap-2">
+                                        <span class="bg-gray-100 px-1.5 py-0.5 rounded text-gray-600 shrink-0">源${i+1}</span>
+                                        <span class="truncate">${escapeHtml(c.source)}</span>
+                                        <span class="text-gray-400">相似度 ${(c.score*100).toFixed(0)}%</span>
+                                    </div>`
+                                ).join('');
+                            } else if (data.type === 'token') {
+                                answerEl.classList.remove('typing');
+                                fullAnswer += data.content;
+                                answerEl.textContent = fullAnswer;
+                                scrollChat();
+                            } else if (data.type === 'error') {
+                                answerEl.classList.remove('typing');
+                                answerEl.innerHTML = `<span class="text-red-500">❌ ${escapeHtml(data.message)}</span>`;
+                            } else if (data.type === 'done') {
+                                answerEl.classList.remove('typing');
+                                if (!fullAnswer) answerEl.textContent = '(无内容)';
+                            }
+                        } catch(_) {}
+                    }
+                }
+            } catch(err) {
+                answerEl.classList.remove('typing');
+                answerEl.innerHTML = `<span class="text-red-500">❌ 请求失败: ${escapeHtml(err.message)}</span>`;
+            } finally {
+                input.disabled = false;
+                btn.disabled = false;
+                isStreaming = false;
+                if (fullAnswer) answerEl.classList.remove('typing');
+                input.focus();
+            }
+        }
+
+        function scrollChat() {
+            const el = document.getElementById('chat-messages');
+            setTimeout(() => { el.scrollTop = el.scrollHeight; }, 50);
+        }
+
+        function escapeHtml(s) {
+            const d = document.createElement('div');
+            d.textContent = s;
+            return d.innerHTML;
+        }
+
+        // 页面加载时拉取文档列表
+        document.addEventListener('DOMContentLoaded', loadDocs);
+    </script>
+
+</body>
+</html>
